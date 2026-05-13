@@ -1,3 +1,8 @@
+/**
+*
+* milestone3.cpp : This file contains the 'main' function. Program execution begins and ends there.
+*
+*/
 #include "cache-manager.hpp"
 #include "benchmark.hpp"
 
@@ -10,49 +15,33 @@
 #include <iomanip>
 #include <sstream>
 #include <limits>
+#include <thread>
+#include <mutex>
+#include <vector>
+#include <algorithm>
+#include <atomic>
 
 #include "json.hpp"
 
 using json = nlohmann::json;
 
 #define _CRT_SECURE_NO_WARNINGS
-#define CONFIG_FILE "milestone2_config.json"
+#define CONFIG_FILE "milestone3_config.json"
 
-// Global variable to be used for logging output
+// Global output file stream
 std::ofstream outFileStream;
 
-/**
-*
-* getOutFile
-*
-* @brief function to return pointer to outFile
-*
-* @param        none
-*
-* @return       pointer to output file
-*/
+// Mutex for thread-safe logging
+std::mutex logMutex;
+
 std::ofstream& getOutFile() {
     return outFileStream;
 }
 
-
-/**
-*
-* setOutFile
-*
-* @brief function to set path and open output file
-*
-* @param filePath       the path to output file
-*
-* @return               nothing
-*/
 void setOutFile(const std::string& filePath) {
-    // Close the current file if it's already open
     if (outFileStream.is_open()) {
         outFileStream.close();
     }
-
-    // Open the new file
     outFileStream.open(filePath);
     if (!outFileStream.is_open()) {
         std::cerr << "Failed to open file: " << filePath << std::endl;
@@ -61,236 +50,307 @@ void setOutFile(const std::string& filePath) {
 
 /**
  * logToFileAndConsole
- *
- * @brief Logs a message to both the console and the output file.
- *
- * This helper function prints a message to the console and writes the same
- * message to the output file.
- *
- * @param message The message to log
+ * 
+ * @brief Logs a message to both the console and the output file in a thread-safe manner.
+ * @param message   The message to log.
  */
-void logToFileAndConsole(std::string message) {
-    // Get the output file
+void logToFileAndConsole(const std::string& message) {
+    std::lock_guard<std::mutex> lock(logMutex); // Locks mutex for the duration of this function
     std::ofstream& outFile = getOutFile();
-
-    std::cout << message << std::endl;  // Print to console 
-    outFile << message << std::endl;  // Write to file
+    std::cout << message << std::endl;
+    outFile << message << std::endl;
 }
 
-/**
-*
-* cacheManagerFunctionalityTest
-*
-* @brief calls CacheManager functions and validates expected behavior
-*
-* @param    config              benchmark config
-* @param    cm                  cache manager with integer key, string value, TBB benchmark
-*
-* @return   nothing, but output is sent to console and written to output file
-*/
-void cacheManagerFunctionalityTest(json config, cache::CacheManager<int, std::string, bench::TbbBench> &cm) {
-    int testSize = config["Milestone2"][0]["defaultVariables"][0]["testSize"];
+// Structure to hold statistics for one cache manager method
+struct MethodStats {
+    long long calls = 0;
+    double totalTime = 0.0;
+    double minTime = std::numeric_limits<double>::max();    // initialized to max so any real time will be lower
+    double maxTime = std::numeric_limits<double>::lowest(); // initialized to lowest so any real time will be higher
 
-    // generate a randome key to retrieve
-    std::random_device rd;                              // 1. create instance of random device
-    std::mt19937 gen(rd());                             // 2. instantiate mersenne twister random number generator, generates seed for random number generator
-    std::uniform_int_distribution<int> distr(1, testSize);   // 3. instantiate class that generates uniformly distributed random numbers within the range 1 to test size
-    int testKey = distr(gen);                           // 4. generate the random number using distr()
-    int existingKey = testKey;
-
-    // get the value from the Cache Manager for testKey
-    // (this is the actual call for the test)
-    auto val = cm.getItem(testKey);
-    
-    // if (val) {
-    //    logToFileAndConsole("Retrieved key: " + std::to_string(testKey) + "; with value: '" + *val + "'");
-    // } else {
-    //    logToFileAndConsole("Key: " + std::to_string(testKey) + " not found (NOT EXPECTED!!!!");
-    // }
-    
-    // try one that is not in the cache
-    testKey = testKey * 1000;
-    val = cm.getItem(testKey);
-
-    // if (val) {
-    //    logToFileAndConsole("Retrieved key: " + std::to_string(testKey) + "; with value (NOT EXPECTED!!!): " + *val);
-    // } else {
-    //    logToFileAndConsole("Key: " + std::to_string(testKey) + " not found (expected)!");
-    // }
-
-    // contains/add/remove sequence for cache manager functionality validation
-    int newKey = testSize + distr(gen);
-    while (cm.contains(newKey)) {
-        ++newKey;
+    // Updates stats after a method call finishes
+    void record(double elapsed) {
+        ++calls;
+        totalTime += elapsed;
+        if (elapsed < minTime) minTime = elapsed;
+        if (elapsed > maxTime) maxTime = elapsed;
     }
 
-    // 1) contains(newKey) should be false
-    bool hasNewKeyBeforeAdd = cm.contains(newKey);
-    // if (!hasNewKeyBeforeAdd) {
-    //     logToFileAndConsole("PASS: contains(" + std::to_string(newKey) + ") returned false before add.");
-    // } else {
-    //     logToFileAndConsole("FAIL: contains(" + std::to_string(newKey) + ") returned true before add.");
-    // }
+    // Adds the thread-local stats to the global stats, once all threads are done
+    void merge(const MethodStats& other) {
+        if (other.calls == 0) return;
+        calls += other.calls;
+        totalTime += other.totalTime;
+        if (other.minTime < minTime) minTime = other.minTime;
+        if (other.maxTime > maxTime) maxTime = other.maxTime;
+    }
 
-    // 2) add(newKey, value)
-    std::string newValue = "Test value for new key: " + std::to_string(newKey);
-    bool addResult = cm.add(newKey, newValue);
-    // logToFileAndConsole((addResult ? "PASS" : "FAIL") + std::string(": add(") + std::to_string(newKey) + ") returned " + (addResult ? "true" : "false") + ".");
+    double avgTime() const {
+        return calls > 0 ? totalTime / static_cast<double>(calls) : 0.0;
+    }
+};
 
-    // 3) contains(newKey) should now be true
-    bool hasNewKeyAfterAdd = cm.contains(newKey);
-    // if (hasNewKeyAfterAdd) {
-    //     logToFileAndConsole("PASS: contains(" + std::to_string(newKey) + ") returned true after add.");
-    // } else {
-    //     logToFileAndConsole("FAIL: contains(" + std::to_string(newKey) + ") returned false after add.");
-    // }
+// Global per-method stats accumulated across all threads
+MethodStats globalGetItemStats;
+MethodStats globalAddStats;
+MethodStats globalContainsStats;
+MethodStats globalRemoveStats;
+std::mutex statsMutex;
 
-    // 4) contains(existingKey) should be true
-    bool hasExistingKeyBeforeRemove = cm.contains(existingKey);
-    // if (hasExistingKeyBeforeRemove) {
-    //     logToFileAndConsole("PASS: contains(" + std::to_string(existingKey) + ") returned true before remove.");
-    // } else {
-    //     logToFileAndConsole("FAIL: contains(" + std::to_string(existingKey) + ") returned false before remove.");
-    // }
-
-    // 5) remove(existingKey)
-    bool removeResult = cm.remove(existingKey);
-    // logToFileAndConsole((removeResult ? "PASS" : "FAIL") + std::string(": remove(") + std::to_string(existingKey) + ") returned " + (removeResult ? "true" : "false") + ".");
-
-    // 6) contains(existingKey) should now be false
-    bool hasExistingKeyAfterRemove = cm.contains(existingKey);
-    // if (!hasExistingKeyAfterRemove) {
-    //     logToFileAndConsole("PASS: contains(" + std::to_string(existingKey) + ") returned false after remove.");
-    // } else {
-    //     logToFileAndConsole("FAIL: contains(" + std::to_string(existingKey) + ") returned true after remove.");
-    // }
-    
-}
+// Atomic counter for unique add() keys (always > 1000 per spec)
+std::atomic<int> addKeyCounter{1001};
 
 /**
 *
-* timeWrapper 
-* 
-* @brief Simple wrapper function that times a limited number of functions
+* benchmarkThread
 *
-* @param    config              benchmark config
+* @brief Thread function that runs benchmark iterations against the Cache Manager.
+*        Each iteration cycles through the dynamic method sequence, times each call,
+*        then logs a per-iteration row. Local stats are merged into global stats on exit.
 *
-* @return   nothing, but output is sent to console and written to output file
+* @param threadId              1-based thread identifier
+* @param testIterations        number of iterations to run
+* @param sleepInterval         seconds to sleep between iterations (0 = no sleep)
+* @param testSize              initial cache load size (used for key range [1, testSize])
+* @param methodSeq             shuffled sequence of method codes (0=getItem,1=add,2=contains,3=remove)
+* @param cm                    reference to the shared CacheManager instance
+*/
+void benchmarkThread(
+    int threadId,
+    int testIterations,
+    int sleepInterval,
+    int testSize,
+    const std::vector<int>& methodSeq,
+    cache::CacheManager<int, std::string, bench::TbbBench>& cm)
+{
+    // Random number generator for hit/miss keys
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_int_distribution<int> hitDist(1, testSize);
+
+    // Each thread maintains its own local stats, merged into global stats at the end of the thread
+    MethodStats localGetItem, localAdd, localContains, localRemove;
+
+    for (int iter = 1; iter <= testIterations; ++iter) {
+        // Track aggregate timing across all calls in this iteration for the table row
+        long long iterCalls = 0;
+        double iterTotal = 0.0;
+        double iterMin = std::numeric_limits<double>::max();
+        double iterMax = std::numeric_limits<double>::lowest();
+
+        for (int code : methodSeq) {
+            double elapsed = 0.0;
+
+            if (code == 0) { // getItem — hit range [1, testSize]
+                int key = hitDist(gen);
+                auto t0 = std::chrono::high_resolution_clock::now();
+                cm.getItem(key);
+                auto t1 = std::chrono::high_resolution_clock::now();
+                elapsed = std::chrono::duration<double>(t1 - t0).count();
+                localGetItem.record(elapsed);
+
+            } else if (code == 1) { // add — unique keys > 1000 per spec
+                int key = addKeyCounter.fetch_add(1);
+                std::string val = "value_" + std::to_string(key);
+                auto t0 = std::chrono::high_resolution_clock::now();
+                cm.add(key, val);
+                auto t1 = std::chrono::high_resolution_clock::now();
+                elapsed = std::chrono::duration<double>(t1 - t0).count();
+                localAdd.record(elapsed);
+
+            } else if (code == 2) { // contains — check existing key [1, testSize]
+                int key = hitDist(gen);
+                auto t0 = std::chrono::high_resolution_clock::now();
+                cm.contains(key);
+                auto t1 = std::chrono::high_resolution_clock::now();
+                elapsed = std::chrono::duration<double>(t1 - t0).count();
+                localContains.record(elapsed);
+
+            } else if (code == 3) { // remove — preloaded key [1, testSize]
+                int key = hitDist(gen);
+                auto t0 = std::chrono::high_resolution_clock::now();
+                cm.remove(key);
+                auto t1 = std::chrono::high_resolution_clock::now();
+                elapsed = std::chrono::duration<double>(t1 - t0).count();
+                localRemove.record(elapsed);
+            }
+
+            ++iterCalls;
+            iterTotal += elapsed;
+            if (elapsed < iterMin) iterMin = elapsed;
+            if (elapsed > iterMax) iterMax = elapsed;
+        }
+
+        // Format iteration end time as HH:MM:SS
+        auto iterEnd = std::chrono::system_clock::now();
+        std::time_t iterEndTime = std::chrono::system_clock::to_time_t(iterEnd);
+        std::tm iterEndTm = *std::localtime(&iterEndTime);
+        std::ostringstream endTimeStream;
+        endTimeStream << std::put_time(&iterEndTm, "%H:%M:%S");
+
+        double iterAvg = iterCalls > 0 ? iterTotal / static_cast<double>(iterCalls) : 0.0;
+
+        // Log per-iteration row: threadId  endTime  iter#  avg  min  max
+        logToFileAndConsole(
+            std::to_string(threadId) + "\t\t" +
+            endTimeStream.str() + "\t\t" +
+            std::to_string(iter) + "\t\t" +
+            std::to_string(iterAvg) + "s\t" +
+            std::to_string(iterMin) + "s\t" +
+            std::to_string(iterMax) + "s"
+        );
+
+        // Sleep between iterations to slow down benchmark, preventing oversaturation of cache manager
+        if (sleepInterval > 0) {
+            std::this_thread::sleep_for(std::chrono::seconds(sleepInterval));
+        }
+    }
+
+    // Merge local per-method stats into global stats under mutex
+    {
+        std::lock_guard<std::mutex> lock(statsMutex);
+        globalGetItemStats.merge(localGetItem);
+        globalAddStats.merge(localAdd);
+        globalContainsStats.merge(localContains);
+        globalRemoveStats.merge(localRemove);
+    }
+}
+
+
+/**
+*
+* timeWrapper
+*
+* @brief Orchestrates the full benchmark: reads ratios from testcaseFile, builds a dynamic
+*        method sequence, loads the cache, spawns degreeOfParallelism threads, then prints
+*        per-method aggregate statistics, clear time, and total run time.
+*
+* @param config     parsed milestone3_config.json
 */
 void timeWrapper(json config) {
-    // set the start time
-    auto start = std::chrono::system_clock::now();                              // 1. returns time_point object representing the current time
-    std::time_t startTime = std::chrono::system_clock::to_time_t(start);       // 2. converts to time_t object, representing the number of seconds since Unix epoch (Jan 1, 1970)
-
-    // output some helpful comments to the console
+    auto start = std::chrono::system_clock::now();
+    std::time_t startTime = std::chrono::system_clock::to_time_t(start);
     std::cout << "\nStarting computation at " << std::ctime(&startTime);
 
-    // need to write out the data for each timed iteration in the following format:
-    // 
-    // iter#    end time    elapsed time     
-    // 
-    // 1        <time1>     10
-    // 2        <time2>     9
-    // 3        <time3>     11
-    // ...
-    //
-    // aggregated statistics:
-    //
-    // avg      min         max
-    //
-    // 10       9           11
+    int testSize             = config["Milestone3"][0]["defaultVariables"][0]["testSize"];
+    int testIterations       = config["Milestone3"][0]["defaultVariables"][0]["testIterations"];
+    int degreeOfParallelism  = config["Milestone3"][0]["defaultVariables"][0]["degreeOfParallelism"];
+    int sleepInterval        = config["Milestone3"][0]["defaultVariables"][0]["sleepInterval"];
 
-    int testSize = config["Milestone2"][0]["defaultVariables"][0]["testSize"];
-    int testIterations = config["Milestone2"][0]["defaultVariables"][0]["testIterations"];
-    
-    // Allocate the cache manager
+    // Load ratioOfMethods from testcase file
+    std::string testcaseFilePath = config["Milestone3"][0]["files"][0]["testcaseFile"];
+    std::ifstream testcaseFile(testcaseFilePath);
+    if (!testcaseFile.is_open()) {
+        std::cerr << "Error opening testcase file: " << testcaseFilePath << std::endl;
+        return;
+    }
+    json cases;
+    testcaseFile >> cases;
+    testcaseFile.close();
+
+    int getItemRatio  = cases["CacheManagerBenchmark"][0]["testCase1"][0]["ratioOfMethods"][0]["getItem"];
+    int addRatio      = cases["CacheManagerBenchmark"][0]["testCase1"][0]["ratioOfMethods"][0]["add"];
+    int containsRatio = cases["CacheManagerBenchmark"][0]["testCase1"][0]["ratioOfMethods"][0]["contains"];
+    int removeRatio   = cases["CacheManagerBenchmark"][0]["testCase1"][0]["ratioOfMethods"][0]["remove"];
+
+    logToFileAndConsole("\nratioOfMethods (from " + testcaseFilePath + "):");
+    logToFileAndConsole("\tgetItem:  " + std::to_string(getItemRatio));
+    logToFileAndConsole("\tadd:      " + std::to_string(addRatio));
+    logToFileAndConsole("\tcontains: " + std::to_string(containsRatio));
+    logToFileAndConsole("\tremove:   " + std::to_string(removeRatio));
+
+    // Build dynamic method sequence (proportional round-robin, shuffled)
+    // Method codes: 0=getItem, 1=add, 2=contains, 3=remove
+    std::vector<int> methodSeq;
+    methodSeq.insert(methodSeq.end(), getItemRatio,  0);
+    methodSeq.insert(methodSeq.end(), addRatio,      1);
+    methodSeq.insert(methodSeq.end(), containsRatio, 2);
+    methodSeq.insert(methodSeq.end(), removeRatio,   3);
+    std::shuffle(methodSeq.begin(), methodSeq.end(), std::mt19937{std::random_device{}()});
+
+    // Allocate cache manager and time the initial load
     cache::CacheManager<int, std::string, bench::TbbBench> cm;
 
-    // measure the time it takes to load all the initial data into the cache
     auto startOfLoad = std::chrono::system_clock::now();
-
-    // Loads test data into the cache 
-    for (auto key = 1; key <= testSize; ++key) {
+    for (int key = 1; key <= testSize; ++key) {
         std::string value = "Test value for key: " + std::to_string(key);
         cm.add(key, value);
-        // logToFileAndConsole("Added key: " + std::to_string(key) + "; value: '" + value + "'");
     }
-
     auto endOfLoad = std::chrono::system_clock::now();
     std::chrono::duration<double> dataLoadTime = endOfLoad - startOfLoad;
-    logToFileAndConsole("\nTime taken to load initial data into cache: " + std::to_string(dataLoadTime.count()) + "s");
+    logToFileAndConsole("\nTime to load initial " + std::to_string(testSize) +
+                        " entries: " + std::to_string(dataLoadTime.count()) + "s");
 
-    // write out the header line for benchmark output file
-    // Layout: iter#        end time    elapsed time       
-    //              1        <time1>     10 (in seconds)
-    logToFileAndConsole("\niter#\t\tend time\telapsed time");
+    // Reset add key counter so new keys are always > max(testSize, 1000)
+    addKeyCounter.store(std::max(testSize + 1, 1001));
 
-    // track aggregate elapsed statistics across all iterations
-    double averageElapsed = 0.0;
-    double minElapsed = std::numeric_limits<double>::max();
-    double maxElapsed = std::numeric_limits<double>::lowest();
-
-    // call the specific functions to time
-    for (int i = 1; i < testIterations + 1; i++) {
-        auto curIterStart = std::chrono::system_clock::now();   
-
-        // add more functions here
-        cacheManagerFunctionalityTest(config, cm);
-
-        auto curIterEnd = std::chrono::system_clock::now();                  
-        std::chrono::duration<double> elapsedSeconds = curIterEnd - curIterStart;
-        double elapsed = elapsedSeconds.count();
-
-        averageElapsed += elapsed;
-        if (elapsed < minElapsed) {
-            minElapsed = elapsed;
-        }
-        if (elapsed > maxElapsed) {
-            maxElapsed = elapsed;
-        }
-
-        std::time_t iterEndTime = std::chrono::system_clock::to_time_t(curIterEnd); // convert to time_t object
-        std::tm iterEndTm = *std::localtime(&iterEndTime);                          // breaks the time_t obj to a tm struct (has fields for hours, mins, secs, etc)
-        std::ostringstream endTimeStream;                                           // create stream to format the end time
-        endTimeStream << std::put_time(&iterEndTm, "%H:%M:%S");                     // read iterEndTm struct into stream and format as HH:MM:SS
-        std::string endTimeString = endTimeStream.str();                            // end time in HH:MM:SS of when that iteration finished
-
-        logToFileAndConsole(std::to_string(i) + "\t\t" + endTimeString + "\t" + std::to_string(elapsed) + "s");
+    // Reset global stats from any previous benchmarks before spawning threads
+    {
+        std::lock_guard<std::mutex> lock(statsMutex);
+        globalGetItemStats = MethodStats{};
+        globalAddStats     = MethodStats{};
+        globalContainsStats = MethodStats{};
+        globalRemoveStats  = MethodStats{};
     }
 
-    // output the aggregated statistics
-    logToFileAndConsole("\n\naggregated statistics:\n\navg\t\t\t\tmin\t\t\t\tmax");
-    if (testIterations > 0) {
-        averageElapsed = averageElapsed / static_cast<double>(testIterations);
-        logToFileAndConsole(std::to_string(averageElapsed) + "\t\t" + std::to_string(minElapsed) + "\t\t" + std::to_string(maxElapsed));
-    } else {
-        logToFileAndConsole("0.000000\t\tN/A\t\tN/A");
-    }
-    
+    // Output per-iteration table header
+    logToFileAndConsole("\nthreadId\tend time\titer #\t\tavg\t\t\tmin\t\t\tmax");
 
-    // execute and time the call to cm.clear() once after all iterations
+    // Spawn degreeOfParallelism threads
+    std::vector<std::thread> threads;
+    threads.reserve(degreeOfParallelism);
+    for (int t = 0; t < degreeOfParallelism; ++t) {
+        // Each thread receives thread ID, # of iterations, sleep interval, test size, method sequence, and a ref to the shared cm
+        threads.emplace_back(benchmarkThread,
+                             t + 1, testIterations, sleepInterval,
+                             testSize, std::cref(methodSeq), std::ref(cm));
+    }
+    // Wait for all threads to finish
+    for (auto& th : threads) {
+        th.join();
+    }
+
+    // Print per-method aggregate stats across all threads
+    logToFileAndConsole("\n\n--- Aggregate Method Statistics (all threads combined) ---");
+    logToFileAndConsole("method\t\ttotal calls\tavg time\t\tmin time\t\tmax time");
+
+    auto printMethodStats = [](const std::string& name, const MethodStats& s) {
+        std::string line = name + "\t\t" + std::to_string(s.calls) + "\t\t";
+        if (s.calls > 0) {
+            line += std::to_string(s.avgTime()) + "s\t\t" +
+                    std::to_string(s.minTime) + "s\t\t" +
+                    std::to_string(s.maxTime) + "s";
+        } else {
+            line += "N/A\t\t\tN/A\t\t\tN/A";
+        }
+        logToFileAndConsole(line);
+    };
+
+    printMethodStats("getItem",  globalGetItemStats);
+    printMethodStats("add",      globalAddStats);
+    printMethodStats("contains", globalContainsStats);
+    printMethodStats("remove",   globalRemoveStats);
+
+    // Time and run the final clear()
     auto clearStart = std::chrono::system_clock::now();
     cm.clear();
     auto clearEnd = std::chrono::system_clock::now();
     std::chrono::duration<double> clearElapsed = clearEnd - clearStart;
-    logToFileAndConsole("\nTime taken to clear cache after all iterations: " + std::to_string(clearElapsed.count()) + "s");
+    logToFileAndConsole("\nTime to clear cache: " + std::to_string(clearElapsed.count()) + "s");
 
-    // set the end time
+    // Total run time
     auto finalEnd = std::chrono::system_clock::now();
-
-    std::chrono::duration<double> elapsedSeconds = finalEnd - start;
+    std::chrono::duration<double> totalElapsed = finalEnd - start;
     std::time_t endTime = std::chrono::system_clock::to_time_t(finalEnd);
 
     std::cout << "\nFinished computation at " << std::ctime(&endTime)
-        << "\nNumber of Iterations: " << testIterations
-        << "\nElapsed time: " << elapsedSeconds.count() << "s";
+              << "Total elapsed time: " << totalElapsed.count() << "s\n";
+    logToFileAndConsole("\nTotal elapsed time: " + std::to_string(totalElapsed.count()) + "s");
 
-    // print out the cache manager results
-    std::cout << "\n\nCache Manager statistics:\n";
+    // Print Cache Manager internal benchmark results
+    std::cout << "\nCache Manager statistics:\n";
     auto benchmarkResults = cm.benchmark();
     bench::printBenchmark(benchmarkResults);
-
-    return;
 }
 
 
@@ -298,47 +358,38 @@ void timeWrapper(json config) {
 *
 * runBenchmark
 *
-* @brief run the benchmark
+* @brief Reads and logs all configuration parameters, then delegates to timeWrapper.
 *
-* @param    config          json configuration
-*
-* @return                   nothing, but output is sent to console and written to output file
+* @param config     parsed milestone3_config.json
 */
 void runBenchmark(json config) {
-    // Retrieve configured test cache size and iterations
-    int testSize = config["Milestone2"][0]["defaultVariables"][0]["testSize"];
-    int testIterations = config["Milestone2"][0]["defaultVariables"][0]["testIterations"];
+    std::string testType        = config["Milestone3"][0]["defaultVariables"][0]["testType"];
+    int testSize                = config["Milestone3"][0]["defaultVariables"][0]["testSize"];
+    int testIterations          = config["Milestone3"][0]["defaultVariables"][0]["testIterations"];
+    int degreeOfParallelism     = config["Milestone3"][0]["defaultVariables"][0]["degreeOfParallelism"];
+    int sleepInterval           = config["Milestone3"][0]["defaultVariables"][0]["sleepInterval"];
 
     logToFileAndConsole("\nProcessing benchmark.");
-    logToFileAndConsole("\n\nConfiguration for benchmark run:");
-    logToFileAndConsole("\n\ttestSize: " + std::to_string(testSize));
-    logToFileAndConsole("\ttestIterations: " + std::to_string(testIterations));
+    logToFileAndConsole("\nConfiguration for benchmark run:");
+    logToFileAndConsole("\ttestType:            " + testType);
+    logToFileAndConsole("\ttestSize:            " + std::to_string(testSize));
+    logToFileAndConsole("\ttestIterations:      " + std::to_string(testIterations));
+    logToFileAndConsole("\tdegreeOfParallelism: " + std::to_string(degreeOfParallelism));
+    logToFileAndConsole("\tsleepInterval:       " + std::to_string(sleepInterval) + "s");
 
-    // call to the timing wrapper (i.e., the actual test)
     timeWrapper(config);
 
     logToFileAndConsole("\nFinished processing benchmark.");
 }
 
+
 /**
 *
 * main
 *
-* main function which does the following:
-*   read config file for input file, output file, error file, hash table size and FIFO size
-*   create a hash table
-*   for each of the test case
-*       process test cases - display results to console and write to output file
-*       print out the hash table
-*       clear out hash table
-*
-* @param    none
-*
-* @return   nothing, but output is written to console and files
+* Reads milestone3_config.json, opens the output file, and runs the benchmark.
 */
-
 int main() {
-    // Load the config file
     std::ifstream configFile(CONFIG_FILE);
     if (!configFile.is_open()) {
         std::cerr << "Error opening config file!" << std::endl;
@@ -349,23 +400,16 @@ int main() {
     configFile >> config;
     configFile.close();
 
-    // Retrieve file paths from the config
-    std::string outputFilePath = config["Milestone2"][0]["files"][0]["outputFile"];
-    std::string errorFilePath = config["Milestone2"][0]["files"][0]["errorLogFile"];
+    std::string outputFilePath = config["Milestone3"][0]["files"][0]["outputFile"];
+    std::string errorFilePath  = config["Milestone3"][0]["files"][0]["errorLogFile"];
 
-    // Open up the outfile and set the output file path using the setter
-    //
-    // Treating output file differently than input and config files
     setOutFile(outputFilePath);
     std::ofstream& outFile = getOutFile();
 
-    // Call the benchmark
     runBenchmark(config);
 
     logToFileAndConsole("\n\nEnd of tests.");
 
-    // Close output file
     outFile.close();
-
     return 0;
 }
